@@ -78,14 +78,15 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> StreamConn<S> {
         header.copy_from_slice(&buf[..4]);
         let (len, framed) = framed_len(header)
             .ok_or_else(|| util::Error::Other("neither STUN nor ChannelData".into()))?;
-        if len != buf.len() {
+        // ChannelData comes padded already from this crate's encoder (as pion's does, even for UDP), or not.
+        if buf.len() != len && buf.len() != framed {
             return Err(util::Error::Other(
                 "a TURN message's length doesn't match it".into(),
             ));
         }
         let mut writer = self.writer.lock().await;
         writer.write_all(buf).await?;
-        writer.write_all(&[0u8; 3][..framed - len]).await?;
+        writer.write_all(&[0u8; 3][..framed - buf.len()]).await?;
         writer.flush().await?;
         Ok(buf.len())
     }
@@ -160,10 +161,13 @@ mod tests {
         // A STUN binding request: type 0x0001, no attributes, the magic cookie and a transaction ID.
         let mut stun = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42];
         stun.extend_from_slice(&[7u8; 12]);
-        // ChannelData on channel 0x4000 with 5 bytes: 3 bytes of padding follow on the wire.
+        // ChannelData on channel 0x4000 with 5 bytes: 3 bytes of padding follow on the wire, whether the caller padded it
+        // (as `ChannelData::encode` does) or not.
         let data = [0x40, 0x00, 0x00, 0x05, 1, 2, 3, 4, 5];
+        let padded = [0x40, 0x00, 0x00, 0x05, 1, 2, 3, 4, 5, 0, 0, 0];
         left.send_to(&stun, addr(9)).await.unwrap();
         left.send(&data).await.unwrap();
+        left.send(&padded).await.unwrap();
         left.send(&stun).await.unwrap();
 
         let mut buf = [0u8; 64];
@@ -171,6 +175,8 @@ mod tests {
         assert_eq!((&buf[..n], from), (&stun[..], addr(1)));
         let n = right.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], &data[..]);
+        let n = right.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &data[..], "padded by the caller, padded once");
         let n = right.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], &stun[..], "the padding was skipped");
 

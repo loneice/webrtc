@@ -757,7 +757,12 @@ impl Agent {
         agent_internal: &Arc<AgentInternal>,
     ) -> Option<ReachedTurnServer> {
         let name = agent_internal.get_name();
-        let host_port = format!("{}:{}", url.host, url.port);
+        // The URL keeps an IPv6 literal without its brackets.
+        let host_port = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
         match (url.scheme, url.proto) {
             (SchemeType::Turn, ProtoType::Udp) => {
                 // A virtual network is IPv4; otherwise the socket follows the server's first address.

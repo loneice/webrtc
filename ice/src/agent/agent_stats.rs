@@ -224,6 +224,11 @@ impl AgentInternal {
                 remote_candidate_id: cp.remote.id(),
                 state: cp.state.load(Ordering::SeqCst).into(),
                 nominated: cp.nominated.load(Ordering::SeqCst),
+                current_round_trip_time: seconds(
+                    cp.current_round_trip_nanos.load(Ordering::SeqCst),
+                ),
+                total_round_trip_time: seconds(cp.total_round_trip_nanos.load(Ordering::SeqCst)),
+                responses_received: cp.responses_received.load(Ordering::SeqCst),
                 ..CandidatePairStats::default()
             };
             res.push(stat);
@@ -280,4 +285,9 @@ impl AgentInternal {
         }
         res
     }
+}
+
+/// Nanoseconds as seconds, as the stats report round trips.
+fn seconds(nanos: u64) -> f64 {
+    nanos as f64 / 1e9
 }

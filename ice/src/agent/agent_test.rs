@@ -2292,3 +2292,87 @@ async fn test_set_urls() -> Result<()> {
 
     Ok(())
 }
+
+/// A pair's round trip comes from its binding responses: the latest one, their sum and how many came.
+#[tokio::test]
+async fn test_candidate_pair_stats_round_trip() -> Result<()> {
+    let a = Agent::new(AgentConfig::default()).await?;
+    let host = |address: &str, port: u16| -> Result<Arc<dyn Candidate + Send + Sync>> {
+        Ok(Arc::new(
+            CandidateHostConfig {
+                base_config: CandidateBaseConfig {
+                    network: "udp".to_owned(),
+                    address: address.to_owned(),
+                    port,
+                    component: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .new_candidate_host()?,
+        ))
+    };
+    let (local, remote) = (host("192.168.1.1", 19216)?, host("1.2.3.5", 12350)?);
+    a.internal
+        .add_pair(Arc::clone(&local), Arc::clone(&remote))
+        .await;
+
+    let stats = a.get_candidate_pairs_stats().await;
+    assert_eq!(stats[0].current_round_trip_time, 0.0, "none measured yet");
+    assert_eq!(stats[0].responses_received, 0);
+
+    let p = a.internal.find_pair(&local, &remote).await.unwrap();
+    p.record_round_trip(Duration::from_millis(10));
+    p.record_round_trip(Duration::from_millis(30));
+    let stats = a.get_candidate_pairs_stats().await;
+    assert!((stats[0].current_round_trip_time - 0.030).abs() < 1e-9);
+    assert!((stats[0].total_round_trip_time - 0.040).abs() < 1e-9);
+    assert_eq!(stats[0].responses_received, 2);
+
+    a.close().await?;
+    Ok(())
+}
+
+/// Connected agents keep measuring the selected pair: its consent checks (every keepalive interval) are answered, so
+/// both sides report a round trip and more responses as time passes.
+#[tokio::test]
+async fn test_selected_pair_round_trip_stays_current() -> Result<()> {
+    let config = || AgentConfig {
+        keepalive_interval: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let (_a_conn, _b_conn, a_agent, b_agent) = pipe(Some(config()), Some(config())).await?;
+
+    let selected = |agent: &Arc<Agent>| {
+        let agent = Arc::clone(agent);
+        async move {
+            agent
+                .get_candidate_pairs_stats()
+                .await
+                .into_iter()
+                .find(|s| s.nominated)
+        }
+    };
+    let before = selected(&a_agent).await.expect("a selected pair");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for agent in [&a_agent, &b_agent] {
+        let after = selected(agent).await.expect("a selected pair");
+        assert!(
+            after.current_round_trip_time > 0.0,
+            "a round trip: {}",
+            after.current_round_trip_time
+        );
+        assert!(after.total_round_trip_time >= after.current_round_trip_time);
+        assert!(
+            after.responses_received >= 2,
+            "consent checks answered: {}",
+            after.responses_received
+        );
+    }
+    let after = selected(&a_agent).await.unwrap();
+    assert!(after.responses_received > before.responses_received);
+
+    a_agent.close().await?;
+    b_agent.close().await?;
+    Ok(())
+}

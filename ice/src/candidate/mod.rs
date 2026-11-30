@@ -17,11 +17,11 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use candidate_base::*;
-use portable_atomic::{AtomicBool, AtomicU16, AtomicU8};
+use portable_atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 
@@ -233,6 +233,11 @@ pub struct CandidatePair {
     pub(crate) state: AtomicU8, // convert it to CandidatePairState,
     pub(crate) nominated: AtomicBool,
     pub(crate) nominate_on_binding_success: AtomicBool,
+    /// The latest binding response's round trip, in nanoseconds (0 before any), their sum, and how many came: what
+    /// the pair's stats report as `currentRoundTripTime`, `totalRoundTripTime` and `responsesReceived`.
+    pub(crate) current_round_trip_nanos: AtomicU64,
+    pub(crate) total_round_trip_nanos: AtomicU64,
+    pub(crate) responses_received: AtomicU64,
 }
 
 impl Default for CandidatePair {
@@ -245,6 +250,9 @@ impl Default for CandidatePair {
             binding_request_count: AtomicU16::new(0),
             nominated: AtomicBool::new(false),
             nominate_on_binding_success: AtomicBool::new(false),
+            current_round_trip_nanos: AtomicU64::new(0),
+            total_round_trip_nanos: AtomicU64::new(0),
+            responses_received: AtomicU64::new(0),
         }
     }
 }
@@ -298,7 +306,21 @@ impl CandidatePair {
             binding_request_count: AtomicU16::new(0),
             nominated: AtomicBool::new(false),
             nominate_on_binding_success: AtomicBool::new(false),
+            current_round_trip_nanos: AtomicU64::new(0),
+            total_round_trip_nanos: AtomicU64::new(0),
+            responses_received: AtomicU64::new(0),
         }
+    }
+
+    /// A binding response arrived `rtt` after its request: connectivity checks and consent checks alike, so the
+    /// selected pair's round trip stays current (RFC 7675 checks it every keepalive interval).
+    pub(crate) fn record_round_trip(&self, rtt: Duration) {
+        // At least a nanosecond, so a measured round trip never reads as none.
+        let nanos = u64::try_from(rtt.as_nanos()).unwrap_or(u64::MAX).max(1);
+        self.current_round_trip_nanos.store(nanos, Ordering::SeqCst);
+        self.total_round_trip_nanos
+            .fetch_add(nanos, Ordering::SeqCst);
+        self.responses_received.fetch_add(1, Ordering::SeqCst);
     }
 
     /// RFC 5245 - 5.7.2.  Computing Pair Priority and Ordering Pairs
